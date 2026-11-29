@@ -474,6 +474,14 @@ def _init_foundry(parser: ArgumentParser) -> None:
     )
 
     group_foundry.add_argument(
+        "--foundry-force",
+        help="Rebuild from scratch (forge build --force) instead of reusing forge's cache",
+        action="store_true",
+        dest="foundry_force",
+        default=DEFAULTS_FLAG_IN_CONFIG["foundry_force"],
+    )
+
+    group_foundry.add_argument(
         "--foundry-deny",
         help="Forge diagnostic level to deny (never, warn, all). Auto-detected for Foundry 1.4+",
         action="store",

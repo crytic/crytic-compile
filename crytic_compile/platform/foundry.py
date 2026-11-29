@@ -6,6 +6,7 @@ import json
 import logging
 import re
 import subprocess
+from collections import defaultdict
 from pathlib import Path
 from typing import TYPE_CHECKING, TypeVar
 
@@ -45,6 +46,80 @@ def _get_forge_version() -> tuple[int, int, int] | None:
     return None
 
 
+def _build_ids_by_group(cache_files: dict) -> dict[tuple[str, str, str], set[str]]:
+    """Build ids of the artifacts in forge's cache, per language, compiler version and profile
+
+    Forge compiles each language (Solidity, Yul, Vyper), compiler version and profile in a
+    separate job with its own build-info.
+
+    Args:
+        cache_files: "files" of forge's solidity-files-cache.json
+
+    Returns:
+        dict: (file extension, version, profile) -> build ids
+    """
+    groups: dict[tuple[str, str, str], set[str]] = defaultdict(set)
+    for source, entry in cache_files.items():
+        language = Path(source).suffix
+        for versions in entry.get("artifacts", {}).values():
+            for version, profiles in versions.items():
+                for profile, artifact in profiles.items():
+                    groups[(language, version, profile)].add(artifact["build_id"])
+    return groups
+
+
+def stale_build_info_reason(
+    project_root: Path, config: PlatformConfig, build_directory: Path, skipped_dirs: list[str]
+) -> str | None:
+    """Why the build-info on disk does not describe exactly one current build, if it does not
+
+    Forge keeps the build-info of every build that still owns an artifact: an incremental build
+    adds a partial build-info next to the previous one, and a build that skips tests reuses a
+    build-info that includes them.
+
+    Args:
+        project_root: Foundry project root
+        config: forge configuration
+        build_directory: build-info directory
+        skipped_dirs: directories (relative to the root) the build skips
+
+    Returns:
+        Optional[str]: the reason, or None if the build-info can be used as is
+    """
+    cache_file = Path(project_root, config.cache_path, "solidity-files-cache.json")
+    if not config.cache or not cache_file.is_file():
+        return "forge's cache is disabled or missing"
+    try:
+        with open(cache_file, encoding="utf8") as file_desc:
+            cache = json.load(file_desc)
+        groups = _build_ids_by_group(cache["files"])
+        builds = set(cache["builds"])
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+        return f"cannot read {cache_file}: {error!r}"
+
+    on_disk = {path.stem for path in build_directory.glob("*.json")}
+    if on_disk != builds:
+        return f"{build_directory} does not hold exactly the builds of {cache_file}"
+    overlapping = sorted(
+        f"{language} {version}/{profile}"
+        for (language, version, profile), ids in groups.items()
+        if len(ids) > 1
+    )
+    if overlapping:
+        return f"several partial builds for {', '.join(overlapping)}"
+    if builds != set().union(*groups.values()):
+        return "a cached build owns no artifact (a partial build of files without contracts?)"
+    skipped = [
+        source
+        for source, entry in cache["files"].items()
+        if entry.get("artifacts")
+        and any(Path(source).is_relative_to(directory) for directory in skipped_dirs)
+    ]
+    if skipped:
+        return f"the cached build includes skipped files such as {skipped[0]}"
+    return None
+
+
 class Foundry(AbstractPlatform):
     """
     Foundry platform
@@ -75,7 +150,8 @@ class Foundry(AbstractPlatform):
         Args:
             crytic_compile (CryticCompile): CryticCompile object to populate
             **kwargs: optional arguments. Used: "foundry_ignore_compile", "foundry_out_directory",
-                "foundry_build_info_directory", "foundry_deny"
+                "foundry_build_info_directory", "foundry_deny", "foundry_compile_all",
+                "foundry_force"
 
         """
 
@@ -90,77 +166,97 @@ class Foundry(AbstractPlatform):
                 "--ignore-compile used, if something goes wrong, consider removing the ignore compile flag"
             )
         else:
-            deny_level = kwargs.get("foundry_deny")
-            if deny_level is None:
-                forge_version = _get_forge_version()
-                if forge_version and forge_version >= (1, 4, 0):
-                    deny_level = "never"
-
-            compilation_command = [
-                "forge",
-                "build",
-                "--build-info",
-            ]
-
-            if deny_level:
-                compilation_command.extend(["--deny", deny_level])
-
-            targeted_build = not self._project_root.samefile(self._target)
-            if targeted_build:
-                compilation_command += [
-                    str(Path(self._target).resolve().relative_to(self._project_root))
-                ]
-
-            compile_all = kwargs.get("foundry_compile_all", False)
-
             foundry_config = self._get_config()
 
-            if not targeted_build and not compile_all and foundry_config:
-                compilation_command += [
-                    "--skip",
-                    f"./{foundry_config.tests_path}/**",
-                    f"./{foundry_config.scripts_path}/**",
-                    "--force",
-                ]
-
-            run(
-                compilation_command,
-                cwd=self._project_root,
-                extra_env={"FOUNDRY_DYNAMIC_TEST_LINKING": "false"},
-            )
-
-        out_directory_detected = foundry_config.out_path if foundry_config else "out"
-        out_directory_config = kwargs.get("foundry_out_directory", None)
-        out_directory = out_directory_config if out_directory_config else out_directory_detected
-
-        # Determine build-info directory: CLI override > forge config > default
-        build_info_override = kwargs.get("foundry_build_info_directory", None)
-        if build_info_override:
-            build_directory = Path(self._project_root, build_info_override)
-        elif foundry_config and foundry_config.build_info_path:
-            build_directory = Path(self._project_root, foundry_config.build_info_path)
-        else:
-            build_directory = Path(self._project_root, out_directory, "build-info")
+        build_directory = self._build_directory(foundry_config, kwargs)
+        if foundry_config is not None:
+            self._build(foundry_config, build_directory, kwargs)
 
         hardhat_like_parsing(
             crytic_compile, str(self._target), build_directory, str(self._project_root)
         )
 
+    def _build_directory(self, foundry_config: PlatformConfig | None, kwargs: dict) -> Path:
+        """Return the build-info directory: CLI override > forge config > <out>/build-info
+
+        Args:
+            foundry_config: forge configuration, None if forge does not run
+            kwargs: crytic-compile options
+
+        Returns:
+            Path: the build-info directory
+        """
+        build_info_override = kwargs.get("foundry_build_info_directory", None)
+        if build_info_override:
+            return Path(self._project_root, build_info_override)
+        if foundry_config and foundry_config.build_info_path:
+            return Path(self._project_root, foundry_config.build_info_path)
+        out_directory_detected = foundry_config.out_path if foundry_config else "out"
+        out_directory = kwargs.get("foundry_out_directory", None) or out_directory_detected
+        return Path(self._project_root, out_directory, "build-info")
+
+    def _build(self, foundry_config: PlatformConfig, build_directory: Path, kwargs: dict) -> None:
+        """Run forge build, reusing forge's cache when its build-info is consistent
+
+        An incremental build writes a partial build-info next to the previous ones, so the
+        cache is only reused when the build-info on disk is one complete build per compiler
+        version and profile, of exactly the files this build selects. Otherwise, and with
+        --foundry-force or a single-file target, forge rebuilds from scratch (--force clears
+        the cache and the artifacts, build-info included).
+
+        Args:
+            foundry_config: forge configuration
+            build_directory: build-info directory
+            kwargs: crytic-compile options
+        """
+        command = ["forge", "build", "--build-info"]
+
+        deny_level = kwargs.get("foundry_deny")
+        if deny_level is None:
+            forge_version = _get_forge_version()
+            if forge_version and forge_version >= (1, 4, 0):
+                deny_level = "never"
+        if deny_level:
+            command.extend(["--deny", deny_level])
+
+        targeted_build = not self._project_root.samefile(self._target)
+        skipped_dirs: list[str] = []
+        if targeted_build:
+            command.append(str(Path(self._target).resolve().relative_to(self._project_root)))
+        elif not kwargs.get("foundry_compile_all", False):
+            skipped_dirs = [foundry_config.tests_path, foundry_config.scripts_path]
+            command += ["--skip"] + [f"./{directory}/**" for directory in skipped_dirs]
+
+        if not kwargs.get("foundry_force", False) and not targeted_build:
+            self._run_forge(command)
+            reason = stale_build_info_reason(
+                self._project_root, foundry_config, build_directory, skipped_dirs
+            )
+            if reason is None:
+                LOGGER.info("Using forge's cached build-info")
+                return
+            LOGGER.info("Rebuilding with --force: %s", reason)
+        self._run_forge(command + ["--force"])
+
+    def _run_forge(self, command: list[str]) -> None:
+        """Run a forge command in the project root
+
+        Args:
+            command: the command
+        """
+        run(
+            command,
+            cwd=self._project_root,
+            extra_env={"FOUNDRY_DYNAMIC_TEST_LINKING": "false"},
+        )
+
     def clean(self, **kwargs: str) -> None:
-        """Clean compilation artifacts
+        """Nothing to do: the build reuses forge's cache only when it is consistent, and
+        rebuilds with --force otherwise, so cleaning up front would only discard the cache.
 
         Args:
             **kwargs: optional arguments.
         """
-
-        ignore_compile = kwargs.get("foundry_ignore_compile", False) or kwargs.get(
-            "ignore_compile", False
-        )
-
-        if ignore_compile:
-            return
-
-        run(["forge", "clean"], cwd=self._project_root)
 
     @staticmethod
     def locate_project_root(file_or_dir: str) -> Path | None:
@@ -244,6 +340,8 @@ class Foundry(AbstractPlatform):
         result.scripts_path = json_config.get("script")
         result.out_path = json_config.get("out")
         result.build_info_path = json_config.get("build_info_path")
+        result.cache = json_config.get("cache", True)
+        result.cache_path = json_config.get("cache_path", "cache")
 
         return result
 
