@@ -78,7 +78,7 @@ def hardhat_like_parsing(
 
             version_from_config = loaded_json["solcVersion"]  # TODO supper vyper
             input_json = loaded_json["input"]
-            compiler = "solc" if input_json["language"] == "Solidity" else "vyper"
+            compiler = _compiler_for_language(input_json["language"], build_info)
             # Foundry has the optimizer dict empty when the "optimizer" key is not set in foundry.toml
             optimized = (
                 input_json["settings"]["optimizer"].get("enabled", False)
@@ -167,6 +167,30 @@ def hardhat_like_parsing(
                         devdoc = info.get("devdoc", {})
                         natspec = Natspec(userdoc, devdoc)
                         source_unit.natspec[contract_name] = natspec
+
+
+_COMPILER_BY_LANGUAGE = {"Solidity": "solc", "Vyper": "vyper", "Yul": "yul"}
+
+
+def _compiler_for_language(language: str, build_info: Path) -> str:
+    """Return the crytic-compile compiler name for a build-info input language
+
+    Args:
+        language: input.language of the build-info
+        build_info: build-info file, for the error message
+
+    Raises:
+        InvalidCompilation: if the language is unknown
+
+    Returns:
+        str: "solc", "vyper" or "yul"
+    """
+    if language not in _COMPILER_BY_LANGUAGE:
+        raise InvalidCompilation(
+            f"{build_info} has the unsupported language {language!r}; "
+            f"expected one of {', '.join(_COMPILER_BY_LANGUAGE)}"
+        )
+    return _COMPILER_BY_LANGUAGE[language]
 
 
 def get_targets_json(loaded_json: dict, build_directory: Path, uniq_id: str) -> dict:
