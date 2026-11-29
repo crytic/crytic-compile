@@ -18,7 +18,12 @@ from crytic_compile.platform.exceptions import InvalidCompilation
 # Handle cycle
 from crytic_compile.platform.solc import relative_to_short
 from crytic_compile.platform.types import Type
-from crytic_compile.utils.naming import convert_filename, extract_name, process_hardhat_v3_filename
+from crytic_compile.utils.naming import (
+    Filename,
+    convert_filename,
+    extract_name,
+    process_hardhat_v3_filename,
+)
 from crytic_compile.utils.natspec import Natspec
 from crytic_compile.utils.subprocess import run
 
@@ -111,13 +116,8 @@ def hardhat_like_parsing(
                             working_dir=working_dir,
                         )
                     else:
-                        path = process_hardhat_v3_filename(original_path)
-
-                        path = convert_filename(
-                            path,
-                            relative_to_short,
-                            crytic_compile,
-                            working_dir=working_dir,
+                        path = _convert_build_info_filename(
+                            original_path, input_json, crytic_compile, working_dir
                         )
 
                     source_unit = compilation_unit.create_source_unit(path)
@@ -133,13 +133,8 @@ def hardhat_like_parsing(
 
             if "contracts" in targets_json:
                 for original_filename, contracts_info in targets_json["contracts"].items():
-                    original_filename = process_hardhat_v3_filename(original_filename)
-
-                    filename = convert_filename(
-                        original_filename,
-                        relative_to_short,
-                        crytic_compile,
-                        working_dir=working_dir,
+                    filename = _convert_build_info_filename(
+                        original_filename, input_json, crytic_compile, working_dir
                     )
 
                     source_unit = compilation_unit.create_source_unit(filename)
@@ -191,6 +186,45 @@ def _compiler_for_language(language: str, build_info: Path) -> str:
             f"expected one of {', '.join(_COMPILER_BY_LANGUAGE)}"
         )
     return _COMPILER_BY_LANGUAGE[language]
+
+
+def _convert_build_info_filename(
+    original_path: str, input_json: dict, crytic_compile: "CryticCompile", working_dir: str
+) -> Filename:
+    """Convert a build-info source path, including sources that exist only in the build-info
+
+    Forge's preprocessor (dynamic test linking) compiles generated files, e.g.
+    foundry-pp/DeployHelper<N>.sol, that are never written to disk. Their content is in the
+    build-info input, so register it instead of failing.
+
+    Args:
+        original_path: source path as written in the build-info
+        input_json: build-info input (language, sources, settings)
+        crytic_compile: CryticCompile object
+        working_dir: working directory
+
+    Raises:
+        InvalidCompilation: if the file is neither on disk nor embedded in the build-info
+
+    Returns:
+        Filename: the converted filename
+    """
+    path = process_hardhat_v3_filename(original_path)
+    try:
+        return convert_filename(path, relative_to_short, crytic_compile, working_dir=working_dir)
+    except InvalidCompilation:
+        content = input_json.get("sources", {}).get(original_path, {}).get("content")
+        if content is None:
+            raise
+    absolute = Path(working_dir, path).resolve()
+    filename = Filename(
+        absolute=absolute.as_posix(),
+        relative=Path(os.path.relpath(absolute, Path.cwd())).as_posix(),
+        short=relative_to_short(Path(path)).as_posix(),
+        used=path,
+    )
+    crytic_compile.add_src_content(filename.absolute, content)
+    return filename
 
 
 def get_targets_json(loaded_json: dict, build_directory: Path, uniq_id: str) -> dict:

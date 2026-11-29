@@ -9,6 +9,7 @@ from crytic_compile import CryticCompile
 from crytic_compile.platform.exceptions import InvalidCompilation
 
 SOLIDITY_SOURCE = "contract A {}\n"
+PREPROCESSED_SOURCE = "contract DeployHelper {}\n"
 
 
 def _contract(with_evm: bool = True) -> dict:
@@ -80,4 +81,32 @@ def test_unknown_build_info_language_is_rejected(tmp_path: Path) -> None:
     _write_build_info(project, "x", _build_info("Fe", {}, {}))
 
     with pytest.raises(InvalidCompilation, match="'Fe'"):
+        _compile(project)
+
+
+def test_source_only_in_build_info_uses_embedded_content(tmp_path: Path) -> None:
+    """Forge preprocessor sources missing on disk are read from the build-info input"""
+    project = _foundry_project(tmp_path)
+    sources = {"src/A.sol": SOLIDITY_SOURCE, "foundry-pp/DeployHelper1.sol": PREPROCESSED_SOURCE}
+    contracts = {"src/A.sol": "A", "foundry-pp/DeployHelper1.sol": "DeployHelper"}
+    _write_build_info(project, "sol", _build_info("Solidity", sources, contracts))
+
+    crytic_compile = _compile(project)
+
+    helper = (project / "foundry-pp" / "DeployHelper1.sol").resolve().as_posix()
+    on_disk = (project / "src" / "A.sol").resolve().as_posix()
+    assert crytic_compile.src_content[helper] == PREPROCESSED_SOURCE
+    assert crytic_compile.src_content[on_disk] == SOLIDITY_SOURCE
+    shorts = {filename.short for filename in crytic_compile.filenames}
+    assert shorts == {"src/A.sol", "foundry-pp/DeployHelper1.sol"}
+
+
+def test_source_missing_everywhere_still_fails(tmp_path: Path) -> None:
+    """A source neither on disk nor embedded in the build-info is still an error"""
+    project = _foundry_project(tmp_path)
+    build_info = _build_info("Solidity", {"src/Gone.sol": SOLIDITY_SOURCE}, {})
+    del build_info["input"]["sources"]["src/Gone.sol"]["content"]
+    _write_build_info(project, "sol", build_info)
+
+    with pytest.raises(InvalidCompilation):
         _compile(project)
