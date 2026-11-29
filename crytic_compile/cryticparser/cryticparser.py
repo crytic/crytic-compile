@@ -482,6 +482,15 @@ def _init_foundry(parser: ArgumentParser) -> None:
     )
 
     group_foundry.add_argument(
+        "--foundry-ast-only",
+        help="Run solc for the ASTs, ABIs and NatSpec only (no bytecode); falls back to forge build "
+        "for what it does not support",
+        action="store_true",
+        dest="foundry_ast_only",
+        default=DEFAULTS_FLAG_IN_CONFIG["foundry_ast_only"],
+    )
+
+    group_foundry.add_argument(
         "--foundry-deny",
         help="Forge diagnostic level to deny (never, warn, all). Auto-detected for Foundry 1.4+",
         action="store",

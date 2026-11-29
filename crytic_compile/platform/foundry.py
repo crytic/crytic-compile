@@ -8,10 +8,11 @@ import re
 import subprocess
 from collections import defaultdict
 from pathlib import Path
-from typing import TYPE_CHECKING, TypeVar
+from typing import TYPE_CHECKING, Any, TypeVar
 
 from crytic_compile.platform.abstract_platform import AbstractPlatform, PlatformConfig
-from crytic_compile.platform.hardhat import hardhat_like_parsing
+from crytic_compile.platform.foundry_ast import UnsupportedProject, compile_asts
+from crytic_compile.platform.hardhat import hardhat_like_parsing, parse_build_info
 from crytic_compile.platform.types import Type
 from crytic_compile.utils.subprocess import run
 
@@ -161,11 +162,13 @@ class Foundry(AbstractPlatform):
         assert project_root is not None
         self._project_root: Path = project_root
         self._config: PlatformConfig | None = None
+        self._config_json: dict[str, Any] = {}
 
     def _get_config(self) -> PlatformConfig | None:
         """Get cached platform config, loading it if needed."""
         if self._config is None:
-            self._config = self.config(self._project_root)
+            self._config_json = self._forge_config_json(self._project_root)
+            self._config = self._platform_config(self._config_json)
         return self._config
 
     def compile(self, crytic_compile: "CryticCompile", **kwargs: str) -> None:
@@ -175,7 +178,7 @@ class Foundry(AbstractPlatform):
             crytic_compile (CryticCompile): CryticCompile object to populate
             **kwargs: optional arguments. Used: "foundry_ignore_compile", "foundry_out_directory",
                 "foundry_build_info_directory", "foundry_deny", "foundry_compile_all",
-                "foundry_force"
+                "foundry_force", "foundry_ast_only"
 
         """
 
@@ -192,6 +195,22 @@ class Foundry(AbstractPlatform):
         else:
             foundry_config = self._get_config()
 
+        if foundry_config is not None and kwargs.get("foundry_ast_only", False):
+            build_infos = self._compile_asts(foundry_config, kwargs)
+            if build_infos is not None:
+                for build_info in build_infos:
+                    version = build_info["solcVersion"]
+                    parse_build_info(
+                        crytic_compile,
+                        f"ast-only-{version}",
+                        build_info,
+                        build_info["output"],
+                        Path(f"solc {version} output"),
+                        str(self._target),
+                        str(self._project_root),
+                    )
+                return
+
         build_directory = self._build_directory(foundry_config, kwargs)
         if foundry_config is not None:
             self._build(foundry_config, build_directory, kwargs)
@@ -199,6 +218,33 @@ class Foundry(AbstractPlatform):
         hardhat_like_parsing(
             crytic_compile, str(self._target), build_directory, str(self._project_root)
         )
+
+    def _compile_asts(self, foundry_config: PlatformConfig, kwargs: dict) -> list[dict] | None:
+        """Compile only the ASTs, ABIs and NatSpec by running solc as forge would
+
+        Args:
+            foundry_config: forge configuration
+            kwargs: crytic-compile options
+
+        Returns:
+            Optional[list[dict]]: one build-info per solc job, or None to fall back to forge build
+        """
+        if self._project_root.samefile(self._target):
+            source_dirs = [foundry_config.src_path]
+            if kwargs.get("foundry_compile_all", False):
+                source_dirs += [foundry_config.tests_path, foundry_config.scripts_path]
+        else:
+            source_dirs = [str(Path(self._target).resolve().relative_to(self._project_root))]
+        try:
+            return compile_asts(
+                self._project_root,
+                self._config_json,
+                source_dirs,
+                self._config_json.get("skip") or [],
+            )
+        except UnsupportedProject as error:
+            LOGGER.info("AST-only compilation unsupported (%s); running forge build", error)
+            return None
 
     def _build_directory(self, foundry_config: PlatformConfig | None, kwargs: dict) -> Path:
         """Return the build-info directory: CLI override > forge config > <out>/build-info
@@ -339,13 +385,36 @@ class Foundry(AbstractPlatform):
         Returns:
             Optional[PlatformConfig]: Platform configuration data such as optimization, remappings...
         """
-        result = PlatformConfig()
+        return Foundry._platform_config(Foundry._forge_config_json(working_dir))
+
+    @staticmethod
+    def _forge_config_json(working_dir: str | Path) -> dict[str, Any]:
+        """Run `forge config --json`
+
+        Args:
+            working_dir: path to the working_dir
+
+        Returns:
+            dict: forge's configuration
+        """
         LOGGER.info("'forge config --json' running")
-        json_config = json.loads(
+        return json.loads(
             subprocess.run(
                 ["forge", "config", "--json"], cwd=working_dir, stdout=subprocess.PIPE, check=True
             ).stdout
         )
+
+    @staticmethod
+    def _platform_config(json_config: Any) -> PlatformConfig:
+        """Extract the platform configuration from forge's configuration
+
+        Args:
+            json_config: `forge config --json`
+
+        Returns:
+            PlatformConfig: Platform configuration data such as optimization, remappings...
+        """
+        result = PlatformConfig()
 
         # Solc configurations
         result.solc_version = json_config.get("solc")

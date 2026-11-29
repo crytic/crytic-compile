@@ -47,6 +47,7 @@ DEFAULTS_FLAG_IN_CONFIG = {
     "foundry_build_info_directory": None,
     "foundry_compile_all": False,
     "foundry_force": False,
+    "foundry_ast_only": False,
     "foundry_deny": None,
     "export_dir": "crytic-export",
     "compile_libraries": None,
