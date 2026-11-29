@@ -18,6 +18,7 @@ from crytic_compile.platform.exceptions import InvalidCompilation
 # Handle cycle
 from crytic_compile.platform.solc import relative_to_short
 from crytic_compile.platform.types import Type
+from crytic_compile.source_unit import SourceUnit
 from crytic_compile.utils.naming import (
     Filename,
     convert_filename,
@@ -146,22 +147,34 @@ def hardhat_like_parsing(
                         compilation_unit.filename_to_contracts[filename].add(contract_name)
 
                         source_unit.abis[contract_name] = info["abi"]
-                        source_unit.bytecodes_init[contract_name] = info["evm"]["bytecode"][
-                            "object"
-                        ]
-                        source_unit.bytecodes_runtime[contract_name] = info["evm"][
-                            "deployedBytecode"
-                        ]["object"]
-                        source_unit.srcmaps_init[contract_name] = info["evm"]["bytecode"][
-                            "sourceMap"
-                        ].split(";")
-                        source_unit.srcmaps_runtime[contract_name] = info["evm"][
-                            "deployedBytecode"
-                        ]["sourceMap"].split(";")
+                        _add_evm_outputs(source_unit, contract_name, info.get("evm", {}))
                         userdoc = info.get("userdoc", {})
                         devdoc = info.get("devdoc", {})
                         natspec = Natspec(userdoc, devdoc)
                         source_unit.natspec[contract_name] = natspec
+
+
+def _add_evm_outputs(source_unit: SourceUnit, contract_name: str, evm: dict) -> None:
+    """Record the bytecode and source maps the compiler output, if it selected them
+
+    An AST-only compilation (outputSelection without evm.*) has no evm section; the
+    bytecode and source maps of its contracts stay unknown.
+
+    Args:
+        source_unit: source unit of the contract
+        contract_name: contract name
+        evm: "evm" output of the contract, empty if absent
+    """
+    bytecode = evm.get("bytecode", {})
+    deployed = evm.get("deployedBytecode", {})
+    if "object" in bytecode:
+        source_unit.bytecodes_init[contract_name] = bytecode["object"]
+    if "object" in deployed:
+        source_unit.bytecodes_runtime[contract_name] = deployed["object"]
+    if "sourceMap" in bytecode:
+        source_unit.srcmaps_init[contract_name] = bytecode["sourceMap"].split(";")
+    if "sourceMap" in deployed:
+        source_unit.srcmaps_runtime[contract_name] = deployed["sourceMap"].split(";")
 
 
 _COMPILER_BY_LANGUAGE = {"Solidity": "solc", "Vyper": "vyper", "Yul": "yul"}

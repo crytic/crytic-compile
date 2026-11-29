@@ -110,3 +110,19 @@ def test_source_missing_everywhere_still_fails(tmp_path: Path) -> None:
 
     with pytest.raises(InvalidCompilation):
         _compile(project)
+
+
+def test_ast_only_build_info_has_no_bytecode(tmp_path: Path) -> None:
+    """Contracts without an evm section (AST-only output selection) parse, bytecode unknown"""
+    project = _foundry_project(tmp_path)
+    build_info = _build_info("Solidity", {"src/A.sol": SOLIDITY_SOURCE}, {"src/A.sol": "A"})
+    build_info["output"]["contracts"]["src/A.sol"]["A"] = _contract(with_evm=False)
+    _write_build_info(project, "sol", build_info)
+
+    (unit,) = _compile(project).compilation_units.values()
+    (source_unit,) = unit.source_units.values()
+
+    assert source_unit.contracts_names == ["A"]
+    assert source_unit.bytecodes_init == {}
+    assert source_unit.srcmaps_runtime == {}
+    assert source_unit.bytecode_init("A") == ""
