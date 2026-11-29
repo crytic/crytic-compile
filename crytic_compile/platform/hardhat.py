@@ -75,83 +75,106 @@ def hardhat_like_parsing(
 
         # The file here should always ends .json, but just in case use ife
         uniq_id = file if ".json" not in file else file[0:-5]
-        compilation_unit = CompilationUnit(crytic_compile, uniq_id)
 
         with open(build_info, encoding="utf8") as file_desc:
             loaded_json = json.load(file_desc)
+        targets_json = get_targets_json(loaded_json, build_directory, uniq_id)
+        parse_build_info(
+            crytic_compile, uniq_id, loaded_json, targets_json, build_info, target, working_dir
+        )
 
-            targets_json = get_targets_json(loaded_json, build_directory, uniq_id)
 
-            version_from_config = loaded_json["solcVersion"]  # TODO supper vyper
-            input_json = loaded_json["input"]
-            compiler = _compiler_for_language(input_json["language"], build_info)
-            # Foundry has the optimizer dict empty when the "optimizer" key is not set in foundry.toml
-            optimized = (
-                input_json["settings"]["optimizer"].get("enabled", False)
-                if "optimizer" in input_json["settings"]
-                else False
+def parse_build_info(
+    crytic_compile: "CryticCompile",
+    uniq_id: str,
+    loaded_json: dict,
+    targets_json: dict,
+    build_info: Path,
+    target: str,
+    working_dir: str,
+) -> None:
+    """Add the compilation unit of one Hardhat-style build-info
+
+    Args:
+        crytic_compile: CryticCompile object
+        uniq_id: unique id of the compilation unit
+        loaded_json: the build-info (solcVersion, input, ...)
+        targets_json: the compiler output (sources, contracts)
+        build_info: where the build-info comes from, for error messages
+        target: target
+        working_dir: working directory
+
+    Raises:
+        InvalidCompilation: if a source has no AST
+    """
+    compilation_unit = CompilationUnit(crytic_compile, uniq_id)
+
+    version_from_config = loaded_json["solcVersion"]  # TODO supper vyper
+    input_json = loaded_json["input"]
+    compiler = _compiler_for_language(input_json["language"], build_info)
+    # Foundry has the optimizer dict empty when the "optimizer" key is not set in foundry.toml
+    optimized = (
+        input_json["settings"]["optimizer"].get("enabled", False)
+        if "optimizer" in input_json["settings"]
+        else False
+    )
+    via_ir = input_json["settings"]["viaIR"] if "viaIR" in input_json["settings"] else False
+
+    compilation_unit.compiler_version = CompilerVersion(
+        compiler=compiler, version=version_from_config, optimized=optimized, via_ir=via_ir
+    )
+
+    skip_filename = compilation_unit.compiler_version.version in [f"0.4.{x}" for x in range(0, 10)]
+
+    if "sources" in targets_json:
+        # Sort sources by ID to ensure correct processing order
+        sources_with_ids = [
+            (path, info, info.get("id")) for path, info in targets_json["sources"].items()
+        ]
+        sources_with_ids.sort(key=lambda x: x[2] if x[2] is not None else float("inf"))
+
+        for original_path, info, source_id in sources_with_ids:
+            if skip_filename:
+                path = convert_filename(
+                    target,
+                    relative_to_short,
+                    crytic_compile,
+                    working_dir=working_dir,
+                )
+            else:
+                path = _convert_build_info_filename(
+                    original_path, input_json, crytic_compile, working_dir
+                )
+
+            source_unit = compilation_unit.create_source_unit(path)
+            source_unit.ast = info.get("ast", info.get("legacyAST"))
+            if source_unit.ast is None:
+                raise InvalidCompilation(f"AST not found for {path} in {build_info} directory")
+
+            # Store source ID mapping for correct export ordering
+            if source_id is not None:
+                compilation_unit.set_source_id(source_id, path)
+
+    if "contracts" in targets_json:
+        for original_filename, contracts_info in targets_json["contracts"].items():
+            filename = _convert_build_info_filename(
+                original_filename, input_json, crytic_compile, working_dir
             )
-            via_ir = input_json["settings"]["viaIR"] if "viaIR" in input_json["settings"] else False
 
-            compilation_unit.compiler_version = CompilerVersion(
-                compiler=compiler, version=version_from_config, optimized=optimized, via_ir=via_ir
-            )
+            source_unit = compilation_unit.create_source_unit(filename)
 
-            skip_filename = compilation_unit.compiler_version.version in [
-                f"0.4.{x}" for x in range(0, 10)
-            ]
+            for original_contract_name, info in contracts_info.items():
+                contract_name = extract_name(original_contract_name)
 
-            if "sources" in targets_json:
-                # Sort sources by ID to ensure correct processing order
-                sources_with_ids = [
-                    (path, info, info.get("id")) for path, info in targets_json["sources"].items()
-                ]
-                sources_with_ids.sort(key=lambda x: x[2] if x[2] is not None else float("inf"))
+                source_unit.add_contract_name(contract_name)
+                compilation_unit.filename_to_contracts[filename].add(contract_name)
 
-                for original_path, info, source_id in sources_with_ids:
-                    if skip_filename:
-                        path = convert_filename(
-                            target,
-                            relative_to_short,
-                            crytic_compile,
-                            working_dir=working_dir,
-                        )
-                    else:
-                        path = _convert_build_info_filename(
-                            original_path, input_json, crytic_compile, working_dir
-                        )
-
-                    source_unit = compilation_unit.create_source_unit(path)
-                    source_unit.ast = info.get("ast", info.get("legacyAST"))
-                    if source_unit.ast is None:
-                        raise InvalidCompilation(
-                            f"AST not found for {path} in {build_info} directory"
-                        )
-
-                    # Store source ID mapping for correct export ordering
-                    if source_id is not None:
-                        compilation_unit.set_source_id(source_id, path)
-
-            if "contracts" in targets_json:
-                for original_filename, contracts_info in targets_json["contracts"].items():
-                    filename = _convert_build_info_filename(
-                        original_filename, input_json, crytic_compile, working_dir
-                    )
-
-                    source_unit = compilation_unit.create_source_unit(filename)
-
-                    for original_contract_name, info in contracts_info.items():
-                        contract_name = extract_name(original_contract_name)
-
-                        source_unit.add_contract_name(contract_name)
-                        compilation_unit.filename_to_contracts[filename].add(contract_name)
-
-                        source_unit.abis[contract_name] = info["abi"]
-                        _add_evm_outputs(source_unit, contract_name, info.get("evm", {}))
-                        userdoc = info.get("userdoc", {})
-                        devdoc = info.get("devdoc", {})
-                        natspec = Natspec(userdoc, devdoc)
-                        source_unit.natspec[contract_name] = natspec
+                source_unit.abis[contract_name] = info["abi"]
+                _add_evm_outputs(source_unit, contract_name, info.get("evm", {}))
+                userdoc = info.get("userdoc", {})
+                devdoc = info.get("devdoc", {})
+                natspec = Natspec(userdoc, devdoc)
+                source_unit.natspec[contract_name] = natspec
 
 
 def _add_evm_outputs(source_unit: SourceUnit, contract_name: str, evm: dict) -> None:
