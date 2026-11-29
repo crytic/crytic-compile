@@ -41,6 +41,16 @@ def test_one_complete_build_is_reused(tmp_path: Path) -> None:
     assert _reason(tmp_path) is None
 
 
+def test_skipped_file_imported_by_a_source_is_reused(tmp_path: Path) -> None:
+    """A build that skips tests still compiles the test files a source imports"""
+    _write_cache(tmp_path, {"src/A.sol": "b1", "test/utils/C.sol": "b1"}, ["b1"])
+    cache_file = tmp_path / "cache" / "solidity-files-cache.json"
+    cache = json.loads(cache_file.read_text("utf8"))
+    cache["files"]["src/A.sol"]["imports"] = ["test/utils/C.sol"]
+    cache_file.write_text(json.dumps(cache), "utf8")
+    assert _reason(tmp_path) is None
+
+
 def test_yul_build_is_reused(tmp_path: Path) -> None:
     """Forge compiles Yul sources in their own job, with the same version and profile"""
     _write_cache(tmp_path, {"src/A.sol": "b1", "src/Y.yul": "b2"}, ["b1", "b2"])
@@ -62,10 +72,17 @@ def test_builds_per_compiler_version_are_reused(tmp_path: Path) -> None:
     [
         ({"src/A.sol": "b1", "src/B.sol": "b2"}, ["b1", "b2"], "several partial builds"),
         ({"src/A.sol": "b1", "test/A.t.sol": "b1"}, ["b1"], "test/A.t.sol"),
+        ({"src/A.sol": "b1", "lib/forge-std/Test.sol": "b1"}, ["b1"], "lib/forge-std"),
         ({"src/A.sol": "b1"}, [], "does not hold exactly"),
         ({"src/A.sol": "b1"}, ["b1", "stale"], "does not hold exactly"),
     ],
-    ids=["incremental", "includes-tests", "build-info-missing", "extra-build-info"],
+    ids=[
+        "incremental",
+        "includes-tests",
+        "includes-test-only-lib",
+        "build-info-missing",
+        "extra-build-info",
+    ],
 )
 def test_stale_build_info_is_detected(
     tmp_path: Path, files: dict[str, str], on_disk: list[str], expected: str

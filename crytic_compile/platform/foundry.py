@@ -68,6 +68,33 @@ def _build_ids_by_group(cache_files: dict) -> dict[tuple[str, str, str], set[str
     return groups
 
 
+def _files_not_imported(cache_files: dict, non_root_dirs: list[str]) -> list[str]:
+    """Cached files that a build skipping `non_root_dirs` would not compile
+
+    Such a build compiles the files outside these directories and what they import, so a
+    test is in the cache only when an earlier build included the tests.
+
+    Args:
+        cache_files: "files" of forge's solidity-files-cache.json
+        non_root_dirs: skipped directories and libraries, relative to the project root
+
+    Returns:
+        list[str]: the files no compiled file imports, sorted
+    """
+    reachable = {
+        source
+        for source in cache_files
+        if not any(Path(source).is_relative_to(directory) for directory in non_root_dirs)
+    }
+    pending = list(reachable)
+    while pending:
+        for imported in cache_files.get(pending.pop(), {}).get("imports", []):
+            if imported not in reachable:
+                reachable.add(imported)
+                pending.append(imported)
+    return sorted(set(cache_files) - reachable)
+
+
 def stale_build_info_reason(
     project_root: Path, config: PlatformConfig, build_directory: Path, skipped_dirs: list[str]
 ) -> str | None:
@@ -81,7 +108,8 @@ def stale_build_info_reason(
         project_root: Foundry project root
         config: forge configuration
         build_directory: build-info directory
-        skipped_dirs: directories (relative to the root) the build skips
+        skipped_dirs: directories (relative to the root) the build skips, except for the
+            files other files import
 
     Returns:
         Optional[str]: the reason, or None if the build-info can be used as is
@@ -109,14 +137,10 @@ def stale_build_info_reason(
         return f"several partial builds for {', '.join(overlapping)}"
     if builds != set().union(*groups.values()):
         return "a cached build owns no artifact (a partial build of files without contracts?)"
-    skipped = [
-        source
-        for source, entry in cache["files"].items()
-        if entry.get("artifacts")
-        and any(Path(source).is_relative_to(directory) for directory in skipped_dirs)
-    ]
-    if skipped:
-        return f"the cached build includes skipped files such as {skipped[0]}"
+    if skipped_dirs:
+        extra = _files_not_imported(cache["files"], skipped_dirs + config.libs_path)
+        if extra:
+            return f"the cached build compiled skipped files such as {extra[0]}"
     return None
 
 
