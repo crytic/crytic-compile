@@ -126,29 +126,45 @@ def _settings_mismatch(build_info: dict[str, Any], config: dict[str, Any]) -> st
     return None
 
 
-def _sources_mismatch(project_root: Path, build_info: dict[str, Any]) -> str | None:
-    """The first embedded source that is not the file on disk
+def _sources_mismatch(project_root: Path, path: Path, build_info: dict[str, Any]) -> str | None:
+    """The first compiled source that is not the file on disk
 
     Source names are forge's resolved paths (remappings and libraries applied), relative to the
-    project root.
+    project root. The embedded content of each source must be the file. Solc may also read a
+    source from disk without forge embedding it: a remapped relative import
+    (foundry-rs/foundry#18672). With no recorded content, such a file must at least not have
+    been modified after the build-info was written.
 
     Args:
         project_root: Foundry project root
+        path: the build-info file
         build_info: a build-info
 
     Returns:
         Optional[str]: the differing source, or None
     """
-    for path, source in build_info["input"]["sources"].items():
-        content = source.get("content")
+    embedded = build_info["input"]["sources"]
+    for source, info in embedded.items():
+        content = info.get("content")
         if content is None:
-            return f"{path} has no embedded content"
+            return f"{source} has no embedded content"
         try:
-            on_disk = Path(project_root, path).read_bytes()
+            on_disk = Path(project_root, source).read_bytes()
         except OSError:
-            return f"{path} is not on disk"
+            return f"{source} is not on disk"
         if on_disk != content.encode("utf8"):
-            return f"{path} changed since it was compiled"
+            return f"{source} changed since it was compiled"
+
+    written = path.stat().st_mtime
+    for source in build_info.get("output", {}).get("sources", {}):
+        if source in embedded:
+            continue
+        try:
+            modified = Path(project_root, source).stat().st_mtime
+        except OSError:
+            return f"{source} is not on disk"
+        if modified > written:
+            return f"{source}, which solc read from disk, changed after the build"
     return None
 
 
@@ -191,7 +207,7 @@ def changed_build_reason(
     compiled: set[str] = set()
     for path, build_info in build_infos:
         reason = _settings_mismatch(build_info, config) or _sources_mismatch(
-            project_root, build_info
+            project_root, path, build_info
         )
         if reason is not None:
             return f"{path.name}: {reason}"

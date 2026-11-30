@@ -5,6 +5,7 @@ forge is faked: it changes nothing on disk, as when its cache invalidation misse
 """
 
 import json
+import os
 from pathlib import Path
 from typing import Any
 from unittest import mock
@@ -69,9 +70,13 @@ def _write_build(
     compiled: list[str],
     build_id: str = "b1",
     version: str = "0.8.26",
+    read_from_disk: tuple[str, ...] = (),
     **settings: Any,
 ) -> None:
-    """A complete forge build of `compiled`, embedding the files as they are now on disk."""
+    """A complete forge build of `compiled`, embedding the files as they are now on disk.
+
+    `read_from_disk` are sources solc compiled without forge embedding them.
+    """
     recorded = {
         "remappings": ["forge-std/=lib/forge-std/src/"],
         "optimizer": {"enabled": True, "runs": 200},
@@ -91,7 +96,7 @@ def _write_build(
             "settings": recorded,
         },
         "output": {
-            "sources": {path: {"id": i} for i, path in enumerate(compiled)},
+            "sources": {path: {"id": i} for i, path in enumerate([*compiled, *read_from_disk])},
             "contracts": {},
         },
     }
@@ -165,6 +170,29 @@ def test_edited_remap_target_is_rebuilt(tmp_path: Path) -> None:
     assert _compile(project, config=config) == [BUILD]
 
     Path(project, "test/summaries/Math.sol").write_text("library Math {}\n", encoding="utf8")
+    assert _compile(project, config=config) == [BUILD, BUILD + ["--force"]]
+
+
+def test_edited_remap_target_read_by_solc_is_rebuilt(tmp_path: Path) -> None:
+    """foundry-rs/foundry#18672 as forge 1.10 records it: forge embeds lib/dep/Math.sol, and
+    solc reads the remap target test/summaries/Math.sol from disk"""
+    project = _project(tmp_path)
+    remapping = "lib/dep/Math.sol=test/summaries/Math.sol"
+    _write_build(
+        project,
+        COMPILED,
+        read_from_disk=("test/summaries/Math.sol",),
+        remappings=["forge-std/=lib/forge-std/src/", remapping],
+    )
+    config = {"remappings": CONFIG["remappings"] + [remapping]}
+    build_info = project / "out" / "build-info" / "b1.json"
+    remap_target = project / "test" / "summaries" / "Math.sol"
+    os.utime(remap_target, (1000, 1000))
+    os.utime(build_info, (2000, 2000))
+    assert _compile(project, config=config) == [BUILD]
+
+    remap_target.write_text("library Math {}\n", encoding="utf8")
+    os.utime(remap_target, (3000, 3000))
     assert _compile(project, config=config) == [BUILD, BUILD + ["--force"]]
 
 
