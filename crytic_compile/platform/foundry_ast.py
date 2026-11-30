@@ -46,7 +46,7 @@ def _unsupported_settings(config: dict[str, Any]) -> list[str]:
     return reasons
 
 
-def _is_skipped(path: str, globs: list[str]) -> bool:
+def is_skipped(path: str, globs: list[str]) -> bool:
     """Whether forge's skip globs (`skip` in foundry.toml, --skip) match a source path
 
     Forge matches globs whose `*` also matches `/`, as fnmatch does.
@@ -232,7 +232,7 @@ def compile_asts(
             for path in job.get("paths", [])
             if path.endswith(".sol")
             and any(Path(path).is_relative_to(directory) for directory in source_dirs)
-            and not _is_skipped(path, skip_globs)
+            and not is_skipped(path, skip_globs)
         ]
         if not roots:
             continue

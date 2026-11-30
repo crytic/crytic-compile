@@ -7,11 +7,17 @@ import logging
 import re
 import subprocess
 from collections import defaultdict
+from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeVar
 
 from crytic_compile.platform.abstract_platform import AbstractPlatform, PlatformConfig
 from crytic_compile.platform.foundry_ast import UnsupportedProject, compile_asts
+from crytic_compile.platform.foundry_reuse import (
+    changed_build_reason,
+    load_build_infos,
+    root_sources,
+)
 from crytic_compile.platform.hardhat import hardhat_like_parsing, parse_build_info
 from crytic_compile.platform.types import Type
 from crytic_compile.utils.subprocess import run
@@ -69,24 +75,20 @@ def _build_ids_by_group(cache_files: dict) -> dict[tuple[str, str, str], set[str
     return groups
 
 
-def _files_not_imported(cache_files: dict, non_root_dirs: list[str]) -> list[str]:
-    """Cached files that a build skipping `non_root_dirs` would not compile
+def _files_not_imported(cache_files: dict, is_root: Callable[[str], bool]) -> list[str]:
+    """Cached files that a build of the root files would not compile
 
-    Such a build compiles the files outside these directories and what they import, so a
-    test is in the cache only when an earlier build included the tests.
+    A build compiles its roots and what they import, so, for instance, a test is in the cache
+    of a build that skips tests only when an earlier build included the tests.
 
     Args:
         cache_files: "files" of forge's solidity-files-cache.json
-        non_root_dirs: skipped directories and libraries, relative to the project root
+        is_root: whether the build compiles a cached file as a root
 
     Returns:
-        list[str]: the files no compiled file imports, sorted
+        list[str]: the files no root imports, sorted
     """
-    reachable = {
-        source
-        for source in cache_files
-        if not any(Path(source).is_relative_to(directory) for directory in non_root_dirs)
-    }
+    reachable = {source for source in cache_files if is_root(source)}
     pending = list(reachable)
     while pending:
         for imported in cache_files.get(pending.pop(), {}).get("imports", []):
@@ -97,7 +99,10 @@ def _files_not_imported(cache_files: dict, non_root_dirs: list[str]) -> list[str
 
 
 def stale_build_info_reason(
-    project_root: Path, config: PlatformConfig, build_directory: Path, skipped_dirs: list[str]
+    project_root: Path,
+    config: PlatformConfig,
+    build_directory: Path,
+    is_root: Callable[[str], bool],
 ) -> str | None:
     """Why the build-info on disk does not describe exactly one current build, if it does not
 
@@ -109,8 +114,7 @@ def stale_build_info_reason(
         project_root: Foundry project root
         config: forge configuration
         build_directory: build-info directory
-        skipped_dirs: directories (relative to the root) the build skips, except for the
-            files other files import
+        is_root: whether the build compiles a cached file (relative to the root) as a root
 
     Returns:
         Optional[str]: the reason, or None if the build-info can be used as is
@@ -138,10 +142,9 @@ def stale_build_info_reason(
         return f"several partial builds for {', '.join(overlapping)}"
     if builds != set().union(*groups.values()):
         return "a cached build owns no artifact (a partial build of files without contracts?)"
-    if skipped_dirs:
-        extra = _files_not_imported(cache["files"], skipped_dirs + config.libs_path)
-        if extra:
-            return f"the cached build compiled skipped files such as {extra[0]}"
+    extra = _files_not_imported(cache["files"], is_root)
+    if extra:
+        return f"the cached build compiled files this build does not select, such as {extra[0]}"
     return None
 
 
@@ -212,12 +215,25 @@ class Foundry(AbstractPlatform):
                 return
 
         build_directory = self._build_directory(foundry_config, kwargs)
+        reused = None
         if foundry_config is not None:
-            self._build(foundry_config, build_directory, kwargs)
+            reused = self._build(foundry_config, build_directory, kwargs)
 
-        hardhat_like_parsing(
-            crytic_compile, str(self._target), build_directory, str(self._project_root)
-        )
+        if reused is None:
+            hardhat_like_parsing(
+                crytic_compile, str(self._target), build_directory, str(self._project_root)
+            )
+            return
+        for path, build_info in reused:
+            parse_build_info(
+                crytic_compile,
+                path.stem,
+                build_info,
+                build_info["output"],
+                path,
+                str(self._target),
+                str(self._project_root),
+            )
 
     def _compile_asts(self, foundry_config: PlatformConfig, kwargs: dict) -> list[dict] | None:
         """Compile only the ASTs, ABIs and NatSpec by running solc as forge would
@@ -265,19 +281,25 @@ class Foundry(AbstractPlatform):
         out_directory = kwargs.get("foundry_out_directory", None) or out_directory_detected
         return Path(self._project_root, out_directory, "build-info")
 
-    def _build(self, foundry_config: PlatformConfig, build_directory: Path, kwargs: dict) -> None:
-        """Run forge build, reusing forge's cache when its build-info is consistent
+    def _build(
+        self, foundry_config: PlatformConfig, build_directory: Path, kwargs: dict
+    ) -> list[tuple[Path, dict[str, Any]]] | None:
+        """Run forge build, reusing forge's cache only when its build-info is verified current
 
-        An incremental build writes a partial build-info next to the previous ones, so the
-        cache is only reused when the build-info on disk is one complete build per compiler
-        version and profile, of exactly the files this build selects. Otherwise, and with
-        --foundry-force or a single-file target, forge rebuilds from scratch (--force clears
-        the cache and the artifacts, build-info included).
+        The build-info is reused when it is one complete build per language, compiler version
+        and profile, of exactly the files this build selects, when every source it embeds is
+        the file on disk, and when its compiler settings are forge's configuration (see
+        foundry_reuse for the forge invalidation bugs this guards against). Otherwise, and
+        with --foundry-force, forge rebuilds from scratch (--force clears the cache and the
+        artifacts, build-info included).
 
         Args:
             foundry_config: forge configuration
             build_directory: build-info directory
             kwargs: crytic-compile options
+
+        Returns:
+            Optional[list]: the verified (path, build-info) pairs, or None after a forced build
         """
         command = ["forge", "build", "--build-info"]
 
@@ -289,24 +311,61 @@ class Foundry(AbstractPlatform):
         if deny_level:
             command.extend(["--deny", deny_level])
 
-        targeted_build = not self._project_root.samefile(self._target)
-        skipped_dirs: list[str] = []
-        if targeted_build:
-            command.append(str(Path(self._target).resolve().relative_to(self._project_root)))
+        roots, is_root = self._roots(foundry_config, kwargs)
+        if not self._project_root.samefile(self._target):
+            command += roots
         elif not kwargs.get("foundry_compile_all", False):
             skipped_dirs = [foundry_config.tests_path, foundry_config.scripts_path]
             command += ["--skip"] + [f"./{directory}/**" for directory in skipped_dirs]
 
-        if not kwargs.get("foundry_force", False) and not targeted_build:
+        if not kwargs.get("foundry_force", False):
             self._run_forge(command)
             reason = stale_build_info_reason(
-                self._project_root, foundry_config, build_directory, skipped_dirs
+                self._project_root, foundry_config, build_directory, is_root
             )
             if reason is None:
-                LOGGER.info("Using forge's cached build-info")
-                return
+                build_infos = load_build_infos(build_directory)
+                sources = root_sources(
+                    self._project_root, roots, self._config_json.get("skip") or []
+                )
+                reason = changed_build_reason(
+                    self._project_root, self._config_json, build_infos, sources
+                )
+                if reason is None:
+                    LOGGER.info("Using forge's cached build-info: sources and settings verified")
+                    return build_infos
             LOGGER.info("Rebuilding with --force: %s", reason)
         self._run_forge(command + ["--force"])
+        return None
+
+    def _roots(
+        self, foundry_config: PlatformConfig, kwargs: dict
+    ) -> tuple[list[str], Callable[[str], bool]]:
+        """What the build compiles as roots: the target file, or the source directories
+
+        Args:
+            foundry_config: forge configuration
+            kwargs: crytic-compile options
+
+        Returns:
+            tuple: the root files or directories relative to the project root, and whether a
+            cached file is a root (libraries and skipped directories are not)
+        """
+        if not self._project_root.samefile(self._target):
+            target = Path(self._target).resolve().relative_to(self._project_root).as_posix()
+            return [target], lambda source: source == target
+        roots = [foundry_config.src_path]
+        not_roots = list(foundry_config.libs_path)
+        if kwargs.get("foundry_compile_all", False):
+            roots += [foundry_config.tests_path, foundry_config.scripts_path]
+        else:
+            not_roots += [foundry_config.tests_path, foundry_config.scripts_path]
+        return (
+            roots,
+            lambda source: (
+                not any(Path(source).is_relative_to(directory) for directory in not_roots)
+            ),
+        )
 
     def _run_forge(self, command: list[str]) -> None:
         """Run a forge command in the project root

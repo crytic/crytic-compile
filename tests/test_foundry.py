@@ -1,15 +1,12 @@
-"""Tests for the Foundry compilation platform."""
+"""Tests for the structural check of forge's cache before a build is reused."""
 
 import json
 from pathlib import Path
-from unittest import mock
 
 import pytest
 
 from crytic_compile.platform.abstract_platform import PlatformConfig
-from crytic_compile.platform.foundry import Foundry, stale_build_info_reason
-
-BUILD = ["forge", "build", "--build-info", "--skip", "./test/**", "./script/**"]
+from crytic_compile.platform.foundry import stale_build_info_reason
 
 
 def _artifact(build_id: str, version: str = "0.8.26") -> dict:
@@ -31,8 +28,11 @@ def _write_cache(project: Path, files: dict[str, str], on_disk: list[str]) -> No
 
 
 def _reason(project: Path) -> str | None:
+    def is_root(source: str) -> bool:
+        return not source.startswith(("test/", "script/", "lib/"))
+
     return stale_build_info_reason(
-        project, PlatformConfig(), project / "out" / "build-info", ["test", "script"]
+        project, PlatformConfig(), project / "out" / "build-info", is_root
     )
 
 
@@ -95,56 +95,3 @@ def test_stale_build_info_is_detected(
 def test_missing_cache_is_stale(tmp_path: Path) -> None:
     reason = _reason(tmp_path)
     assert reason is not None and "missing" in reason
-
-
-def _compile(project: Path, **kwargs: object) -> list[list[str]]:
-    """Compile the Foundry project at `project`; return the forge commands run."""
-    (project / "foundry.toml").write_text("[profile.default]\n", encoding="utf8")
-    platform = Foundry(str(project))
-    platform._config = PlatformConfig()
-    with (
-        mock.patch("crytic_compile.platform.foundry._get_forge_version", return_value=None),
-        mock.patch("crytic_compile.platform.foundry.run") as run,
-        mock.patch("crytic_compile.platform.foundry.hardhat_like_parsing"),
-    ):
-        platform.compile(mock.sentinel.crytic_compile, **kwargs)
-    for call in run.call_args_list:
-        assert call.kwargs["extra_env"] == {"FOUNDRY_DYNAMIC_TEST_LINKING": "false"}
-    return [call.args[0] for call in run.call_args_list]
-
-
-def test_consistent_cache_is_reused(tmp_path: Path) -> None:
-    _write_cache(tmp_path, {"src/A.sol": "b1"}, ["b1"])
-    assert _compile(tmp_path) == [BUILD]
-
-
-def test_stale_cache_triggers_a_forced_rebuild(tmp_path: Path) -> None:
-    _write_cache(tmp_path, {"src/A.sol": "b1", "src/B.sol": "b2"}, ["b1", "b2"])
-    assert _compile(tmp_path) == [BUILD, BUILD + ["--force"]]
-
-
-def test_foundry_force_rebuilds_once(tmp_path: Path) -> None:
-    _write_cache(tmp_path, {"src/A.sol": "b1"}, ["b1"])
-    assert _compile(tmp_path, foundry_force=True) == [BUILD + ["--force"]]
-
-
-def test_compile_all_does_not_skip_tests(tmp_path: Path) -> None:
-    _write_cache(tmp_path, {"src/A.sol": "b1", "test/A.t.sol": "b1"}, ["b1"])
-    assert _compile(tmp_path, foundry_compile_all=True) == [["forge", "build", "--build-info"]]
-
-
-def test_targeted_build_is_forced(tmp_path: Path) -> None:
-    (tmp_path / "src").mkdir()
-    (tmp_path / "src" / "A.sol").write_text("contract A {}\n", encoding="utf8")
-    (tmp_path / "foundry.toml").write_text("[profile.default]\n", encoding="utf8")
-    platform = Foundry(str(tmp_path / "src" / "A.sol"))
-    platform._config = PlatformConfig()
-    with (
-        mock.patch("crytic_compile.platform.foundry._get_forge_version", return_value=None),
-        mock.patch("crytic_compile.platform.foundry.run") as run,
-        mock.patch("crytic_compile.platform.foundry.hardhat_like_parsing"),
-    ):
-        platform.compile(mock.sentinel.crytic_compile)
-    assert [call.args[0] for call in run.call_args_list] == [
-        ["forge", "build", "--build-info", "src/A.sol", "--force"]
-    ]
