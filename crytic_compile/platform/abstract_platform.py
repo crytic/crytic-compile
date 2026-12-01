@@ -43,6 +43,8 @@ class PlatformConfig:
     scripts_path: str = "script"
     out_path: str = "out"
     build_info_path: str | None = None
+    cache: bool = True
+    cache_path: str = "cache"
 
 
 class AbstractPlatform(metaclass=abc.ABCMeta):

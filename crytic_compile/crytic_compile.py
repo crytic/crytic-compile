@@ -192,6 +192,7 @@ class CryticCompile:
         self._dependencies: set = set()
 
         self._src_content: dict = {}
+        self._src_content_loaded = False
 
         # Mapping each file to
         #  offset -> line, column
@@ -513,8 +514,10 @@ class CryticCompile:
         Returns:
             Dict[str, str]: filename -> source_code
         """
-        # If we have no source code loaded yet, load it for every contract.
-        if not self._src_content:
+        # Load the source code of every file once. Platforms may have registered the content of
+        # files that exist only in the build output (see add_src_content); keep those.
+        if not self._src_content_loaded:
+            self._src_content_loaded = True
             for filename in self.filenames:
                 if filename.absolute not in self._src_content and os.path.isfile(filename.absolute):
                     with open(
@@ -531,6 +534,16 @@ class CryticCompile:
             src (Dict): New source content
         """
         self._src_content = src
+        self._src_content_loaded = True
+
+    def add_src_content(self, filename_absolute: str, content: str) -> None:
+        """Register the source code of a file that does not exist on disk
+
+        Args:
+            filename_absolute (str): absolute filename
+            content (str): source code the compiler received for this file
+        """
+        self._src_content[filename_absolute] = content
 
     def src_content_for_file(self, filename_absolute: str) -> str | None:
         """Get the source code of the file

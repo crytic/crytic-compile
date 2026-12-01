@@ -4,7 +4,7 @@ Test loading from a zip archive
 
 from pathlib import Path
 
-from crytic_compile.utils.zip import load_from_zip
+from crytic_compile.utils.zip import load_from_zip, save_to_zip
 
 TEST_DIR = Path(__file__).resolve().parent
 
@@ -94,3 +94,19 @@ def test_zip_archive() -> None:
         ":::o",
     ]
     assert source_unit.hashes("C") == {"v()": 2083454138}
+
+
+def test_zip_archive_keeps_via_ir_and_optimize_runs(tmp_path: Path) -> None:
+    """A unit saved and reloaded through the standard export keeps via_ir and optimize_runs"""
+    zip_file = Path(TEST_DIR, "call_to_variable-all.sol-0.5.8-legacy.zip").as_posix()
+    crytic_compile = load_from_zip(zip_file)[0]
+    compilation_unit = list(crytic_compile.compilation_units.values())[0]
+    compilation_unit.compiler_version.via_ir = True
+    compilation_unit.compiler_version.optimize_runs = 200
+
+    exported = Path(tmp_path, "exported.zip").as_posix()
+    save_to_zip([crytic_compile], exported)
+    reloaded = list(load_from_zip(exported)[0].compilation_units.values())[0]
+
+    assert reloaded.compiler_version.via_ir is True
+    assert reloaded.compiler_version.optimize_runs == 200

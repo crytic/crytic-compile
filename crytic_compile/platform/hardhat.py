@@ -18,7 +18,13 @@ from crytic_compile.platform.exceptions import InvalidCompilation
 # Handle cycle
 from crytic_compile.platform.solc import relative_to_short
 from crytic_compile.platform.types import Type
-from crytic_compile.utils.naming import convert_filename, extract_name, process_hardhat_v3_filename
+from crytic_compile.source_unit import SourceUnit
+from crytic_compile.utils.naming import (
+    Filename,
+    convert_filename,
+    extract_name,
+    process_hardhat_v3_filename,
+)
 from crytic_compile.utils.natspec import Natspec
 from crytic_compile.utils.subprocess import run
 
@@ -69,104 +75,192 @@ def hardhat_like_parsing(
 
         # The file here should always ends .json, but just in case use ife
         uniq_id = file if ".json" not in file else file[0:-5]
-        compilation_unit = CompilationUnit(crytic_compile, uniq_id)
 
         with open(build_info, encoding="utf8") as file_desc:
             loaded_json = json.load(file_desc)
+        targets_json = get_targets_json(loaded_json, build_directory, uniq_id)
+        parse_build_info(
+            crytic_compile, uniq_id, loaded_json, targets_json, build_info, target, working_dir
+        )
 
-            targets_json = get_targets_json(loaded_json, build_directory, uniq_id)
 
-            version_from_config = loaded_json["solcVersion"]  # TODO supper vyper
-            input_json = loaded_json["input"]
-            compiler = "solc" if input_json["language"] == "Solidity" else "vyper"
-            # Foundry has the optimizer dict empty when the "optimizer" key is not set in foundry.toml
-            optimized = (
-                input_json["settings"]["optimizer"].get("enabled", False)
-                if "optimizer" in input_json["settings"]
-                else False
+def parse_build_info(
+    crytic_compile: "CryticCompile",
+    uniq_id: str,
+    loaded_json: dict,
+    targets_json: dict,
+    build_info: Path,
+    target: str,
+    working_dir: str,
+) -> None:
+    """Add the compilation unit of one Hardhat-style build-info
+
+    Args:
+        crytic_compile: CryticCompile object
+        uniq_id: unique id of the compilation unit
+        loaded_json: the build-info (solcVersion, input, ...)
+        targets_json: the compiler output (sources, contracts)
+        build_info: where the build-info comes from, for error messages
+        target: target
+        working_dir: working directory
+
+    Raises:
+        InvalidCompilation: if a source has no AST
+    """
+    compilation_unit = CompilationUnit(crytic_compile, uniq_id)
+
+    version_from_config = loaded_json["solcVersion"]  # TODO supper vyper
+    input_json = loaded_json["input"]
+    compiler = _compiler_for_language(input_json["language"], build_info)
+    # Foundry has the optimizer dict empty when the "optimizer" key is not set in foundry.toml
+    optimized = (
+        input_json["settings"]["optimizer"].get("enabled", False)
+        if "optimizer" in input_json["settings"]
+        else False
+    )
+    via_ir = input_json["settings"]["viaIR"] if "viaIR" in input_json["settings"] else False
+
+    compilation_unit.compiler_version = CompilerVersion(
+        compiler=compiler, version=version_from_config, optimized=optimized, via_ir=via_ir
+    )
+
+    skip_filename = compilation_unit.compiler_version.version in [f"0.4.{x}" for x in range(0, 10)]
+
+    if "sources" in targets_json:
+        # Sort sources by ID to ensure correct processing order
+        sources_with_ids = [
+            (path, info, info.get("id")) for path, info in targets_json["sources"].items()
+        ]
+        sources_with_ids.sort(key=lambda x: x[2] if x[2] is not None else float("inf"))
+
+        for original_path, info, source_id in sources_with_ids:
+            if skip_filename:
+                path = convert_filename(
+                    target,
+                    relative_to_short,
+                    crytic_compile,
+                    working_dir=working_dir,
+                )
+            else:
+                path = _convert_build_info_filename(
+                    original_path, input_json, crytic_compile, working_dir
+                )
+
+            source_unit = compilation_unit.create_source_unit(path)
+            source_unit.ast = info.get("ast", info.get("legacyAST"))
+            if source_unit.ast is None:
+                raise InvalidCompilation(f"AST not found for {path} in {build_info} directory")
+
+            # Store source ID mapping for correct export ordering
+            if source_id is not None:
+                compilation_unit.set_source_id(source_id, path)
+
+    if "contracts" in targets_json:
+        for original_filename, contracts_info in targets_json["contracts"].items():
+            filename = _convert_build_info_filename(
+                original_filename, input_json, crytic_compile, working_dir
             )
-            via_ir = input_json["settings"]["viaIR"] if "viaIR" in input_json["settings"] else False
 
-            compilation_unit.compiler_version = CompilerVersion(
-                compiler=compiler, version=version_from_config, optimized=optimized, via_ir=via_ir
-            )
+            source_unit = compilation_unit.create_source_unit(filename)
 
-            skip_filename = compilation_unit.compiler_version.version in [
-                f"0.4.{x}" for x in range(0, 10)
-            ]
+            for original_contract_name, info in contracts_info.items():
+                contract_name = extract_name(original_contract_name)
 
-            if "sources" in targets_json:
-                # Sort sources by ID to ensure correct processing order
-                sources_with_ids = [
-                    (path, info, info.get("id")) for path, info in targets_json["sources"].items()
-                ]
-                sources_with_ids.sort(key=lambda x: x[2] if x[2] is not None else float("inf"))
+                source_unit.add_contract_name(contract_name)
+                compilation_unit.filename_to_contracts[filename].add(contract_name)
 
-                for original_path, info, source_id in sources_with_ids:
-                    if skip_filename:
-                        path = convert_filename(
-                            target,
-                            relative_to_short,
-                            crytic_compile,
-                            working_dir=working_dir,
-                        )
-                    else:
-                        path = process_hardhat_v3_filename(original_path)
+                source_unit.abis[contract_name] = info["abi"]
+                _add_evm_outputs(source_unit, contract_name, info.get("evm", {}))
+                userdoc = info.get("userdoc", {})
+                devdoc = info.get("devdoc", {})
+                natspec = Natspec(userdoc, devdoc)
+                source_unit.natspec[contract_name] = natspec
 
-                        path = convert_filename(
-                            path,
-                            relative_to_short,
-                            crytic_compile,
-                            working_dir=working_dir,
-                        )
 
-                    source_unit = compilation_unit.create_source_unit(path)
-                    source_unit.ast = info.get("ast", info.get("legacyAST"))
-                    if source_unit.ast is None:
-                        raise InvalidCompilation(
-                            f"AST not found for {path} in {build_info} directory"
-                        )
+def _add_evm_outputs(source_unit: SourceUnit, contract_name: str, evm: dict) -> None:
+    """Record the bytecode and source maps the compiler output, if it selected them
 
-                    # Store source ID mapping for correct export ordering
-                    if source_id is not None:
-                        compilation_unit.set_source_id(source_id, path)
+    An AST-only compilation (outputSelection without evm.*) has no evm section; the
+    bytecode and source maps of its contracts stay unknown.
 
-            if "contracts" in targets_json:
-                for original_filename, contracts_info in targets_json["contracts"].items():
-                    original_filename = process_hardhat_v3_filename(original_filename)
+    Args:
+        source_unit: source unit of the contract
+        contract_name: contract name
+        evm: "evm" output of the contract, empty if absent
+    """
+    bytecode = evm.get("bytecode", {})
+    deployed = evm.get("deployedBytecode", {})
+    if "object" in bytecode:
+        source_unit.bytecodes_init[contract_name] = bytecode["object"]
+    if "object" in deployed:
+        source_unit.bytecodes_runtime[contract_name] = deployed["object"]
+    if "sourceMap" in bytecode:
+        source_unit.srcmaps_init[contract_name] = bytecode["sourceMap"].split(";")
+    if "sourceMap" in deployed:
+        source_unit.srcmaps_runtime[contract_name] = deployed["sourceMap"].split(";")
 
-                    filename = convert_filename(
-                        original_filename,
-                        relative_to_short,
-                        crytic_compile,
-                        working_dir=working_dir,
-                    )
 
-                    source_unit = compilation_unit.create_source_unit(filename)
+_COMPILER_BY_LANGUAGE = {"Solidity": "solc", "Vyper": "vyper", "Yul": "yul"}
 
-                    for original_contract_name, info in contracts_info.items():
-                        contract_name = extract_name(original_contract_name)
 
-                        source_unit.add_contract_name(contract_name)
-                        compilation_unit.filename_to_contracts[filename].add(contract_name)
+def _compiler_for_language(language: str, build_info: Path) -> str:
+    """Return the crytic-compile compiler name for a build-info input language
 
-                        source_unit.abis[contract_name] = info["abi"]
-                        source_unit.bytecodes_init[contract_name] = info["evm"]["bytecode"][
-                            "object"
-                        ]
-                        source_unit.bytecodes_runtime[contract_name] = info["evm"][
-                            "deployedBytecode"
-                        ]["object"]
-                        source_unit.srcmaps_init[contract_name] = info["evm"]["bytecode"][
-                            "sourceMap"
-                        ].split(";")
-                        source_unit.srcmaps_runtime[contract_name] = info["evm"][
-                            "deployedBytecode"
-                        ]["sourceMap"].split(";")
-                        userdoc = info.get("userdoc", {})
-                        devdoc = info.get("devdoc", {})
-                        natspec = Natspec(userdoc, devdoc)
-                        source_unit.natspec[contract_name] = natspec
+    Args:
+        language: input.language of the build-info
+        build_info: build-info file, for the error message
+
+    Raises:
+        InvalidCompilation: if the language is unknown
+
+    Returns:
+        str: "solc", "vyper" or "yul"
+    """
+    if language not in _COMPILER_BY_LANGUAGE:
+        raise InvalidCompilation(
+            f"{build_info} has the unsupported language {language!r}; "
+            f"expected one of {', '.join(_COMPILER_BY_LANGUAGE)}"
+        )
+    return _COMPILER_BY_LANGUAGE[language]
+
+
+def _convert_build_info_filename(
+    original_path: str, input_json: dict, crytic_compile: "CryticCompile", working_dir: str
+) -> Filename:
+    """Convert a build-info source path, including sources that exist only in the build-info
+
+    Forge's preprocessor (dynamic test linking) compiles generated files, e.g.
+    foundry-pp/DeployHelper<N>.sol, that are never written to disk. Their content is in the
+    build-info input, so register it instead of failing.
+
+    Args:
+        original_path: source path as written in the build-info
+        input_json: build-info input (language, sources, settings)
+        crytic_compile: CryticCompile object
+        working_dir: working directory
+
+    Raises:
+        InvalidCompilation: if the file is neither on disk nor embedded in the build-info
+
+    Returns:
+        Filename: the converted filename
+    """
+    path = process_hardhat_v3_filename(original_path)
+    try:
+        return convert_filename(path, relative_to_short, crytic_compile, working_dir=working_dir)
+    except InvalidCompilation:
+        content = input_json.get("sources", {}).get(original_path, {}).get("content")
+        if content is None:
+            raise
+    absolute = Path(working_dir, path).resolve()
+    filename = Filename(
+        absolute=absolute.as_posix(),
+        relative=Path(os.path.relpath(absolute, Path.cwd())).as_posix(),
+        short=relative_to_short(Path(path)).as_posix(),
+        used=path,
+    )
+    crytic_compile.add_src_content(filename.absolute, content)
+    return filename
 
 
 def get_targets_json(loaded_json: dict, build_directory: Path, uniq_id: str) -> dict:

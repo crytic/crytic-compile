@@ -252,6 +252,8 @@ def generate_standard_export(crytic_compile: "CryticCompile") -> dict:
                 "compiler": compilation_unit.compiler_version.compiler,
                 "version": compilation_unit.compiler_version.version,
                 "optimized": compilation_unit.compiler_version.optimized,
+                "optimize_runs": compilation_unit.compiler_version.optimize_runs,
+                "via_ir": compilation_unit.compiler_version.via_ir,
             }
 
         compilation_units[key] = {
@@ -434,6 +436,8 @@ def _load_from_compile_current(crytic_compile: "CryticCompile", loaded_json: dic
             compiler=compilation_unit_json["compiler"]["compiler"],
             version=compilation_unit_json["compiler"]["version"],
             optimized=compilation_unit_json["compiler"]["optimized"],
+            optimize_runs=compilation_unit_json["compiler"].get("optimize_runs"),
+            via_ir=compilation_unit_json["compiler"].get("via_ir"),
         )
 
         compilation_unit.filenames = [
