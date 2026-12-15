@@ -66,11 +66,11 @@ jobs:
           printf 'C:\\msys64\\mingw64\\bin\n' >> "$GITHUB_PATH"
           printf 'C:\\msys64\\usr\\bin\n' >> "$GITHUB_PATH"
       - name: Set up Node
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1  # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
         with:
           node-version: ${{ matrix.node-version || '20' }}
       - name: Set up Python ${{ matrix.python }}
-        uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884  # v10.3.0
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
         with:
           python-version: ${{ matrix.python }}
           activate-environment: true
@@ -80,15 +80,15 @@ jobs:
           solc-select use 0.5.7 --always-install
       - name: Set up nix
         if: matrix.type == 'dapp'
-        uses: cachix/install-nix-action@448cde739abec1eaf0646249e3d25bb8d9bc7702  # v31.11.2
+        uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877  # v32.1.0
       - name: Set up cachix
         if: matrix.type == 'dapp'
-        uses: cachix/cachix-action@38b082610b782e7e93e209c35fd730d399dee866  # v17
+        uses: cachix/cachix-action@982fc1dcbd6f7b2fc2fffb14df5755bd482f4a1d  # v18.0.0
         with:
           name: dapp
       - name: Install Foundry
         if: matrix.type == 'foundry'
-        uses: foundry-rs/foundry-toolchain@908c540300062bd5a7e473851cdb4282204cee09  # v1.9.1
+        uses: foundry-rs/foundry-toolchain@dba66c27052e63476d886f22216e119ba7e615bf  # v1.9.2
       - name: Run Tests
         env:
           TEST_TYPE: ${{ matrix.type }}
