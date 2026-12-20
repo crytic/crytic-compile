@@ -97,12 +97,14 @@ class VyperStandardJson(AbstractPlatform):
                 ].replace("0x", "")
                 # Vyper does not provide the source mapping for the init bytecode
                 source_unit.srcmaps_init[contract_name] = []
-                source_unit.srcmaps_runtime[contract_name] = contract_metadata["evm"][
-                    "deployedBytecode"
-                ]["sourceMap"].split(";")
-                source_unit.bytecodes_runtime[contract_name] = contract_metadata["evm"][
-                    "deployedBytecode"
-                ]["object"].replace("0x", "")
+                deployed_bytecode = contract_metadata["evm"]["deployedBytecode"]
+                source_map = deployed_bytecode["sourceMap"]
+                if isinstance(source_map, dict):
+                    source_map = source_map["pc_pos_map_compressed"]
+                source_unit.srcmaps_runtime[contract_name] = source_map.split(";")
+                source_unit.bytecodes_runtime[contract_name] = deployed_bytecode["object"].replace(
+                    "0x", ""
+                )
                 source_unit.natspec[contract_name] = Natspec(
                     contract_metadata["userdoc"], contract_metadata["devdoc"]
                 )
