@@ -26,6 +26,27 @@ if TYPE_CHECKING:
 LOGGER = logging.getLogger("CryticCompile")
 
 
+def _extract_runtime_srcmap(source_map: str | dict, bytecode_hex: str) -> list[str]:
+    if not isinstance(source_map, dict):
+        return source_map.split(";")
+
+    entries = source_map["pc_pos_map_compressed"].split(";")
+    bytecode = bytes.fromhex(bytecode_hex)
+    if not bytecode or len(entries) != len(bytecode):
+        return entries
+
+    # Vyper 0.4+ emits one entry per bytecode byte; collapse PUSH immediates to
+    # instruction boundaries to match crytic-compile's instruction-indexed srcmaps.
+    instruction_entries: list[str] = []
+    pc = 0
+    size = len(bytecode)
+    while pc < size:
+        instruction_entries.append(entries[pc])
+        opcode = bytecode[pc]
+        pc += 1 + (opcode - 0x5F if 0x60 <= opcode <= 0x7F else 0)
+    return instruction_entries
+
+
 class VyperStandardJson(AbstractPlatform):
     """
     Vyper platform
@@ -98,12 +119,10 @@ class VyperStandardJson(AbstractPlatform):
                 # Vyper does not provide the source mapping for the init bytecode
                 source_unit.srcmaps_init[contract_name] = []
                 deployed_bytecode = contract_metadata["evm"]["deployedBytecode"]
-                source_map = deployed_bytecode["sourceMap"]
-                if isinstance(source_map, dict):
-                    source_map = source_map["pc_pos_map_compressed"]
-                source_unit.srcmaps_runtime[contract_name] = source_map.split(";")
-                source_unit.bytecodes_runtime[contract_name] = deployed_bytecode["object"].replace(
-                    "0x", ""
+                bytecode_runtime = deployed_bytecode["object"].replace("0x", "")
+                source_unit.bytecodes_runtime[contract_name] = bytecode_runtime
+                source_unit.srcmaps_runtime[contract_name] = _extract_runtime_srcmap(
+                    deployed_bytecode["sourceMap"], bytecode_runtime
                 )
                 source_unit.natspec[contract_name] = Natspec(
                     contract_metadata["userdoc"], contract_metadata["devdoc"]
