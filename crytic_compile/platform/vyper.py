@@ -26,6 +26,43 @@ if TYPE_CHECKING:
 LOGGER = logging.getLogger("CryticCompile")
 
 
+def _extract_runtime_srcmap(source_map: str | dict, bytecode_hex: str) -> list[str]:
+    if not isinstance(source_map, dict):
+        return source_map.split(";")
+
+    entries = source_map["pc_pos_map_compressed"].split(";")
+    bytecode = bytes.fromhex(bytecode_hex)
+    if not bytecode or len(entries) > len(bytecode):
+        return entries
+
+    # Vyper 0.4+ emits one entry per bytecode byte; collapse PUSH immediates to
+    # instruction boundaries while carrying forward compressed fields across skipped bytes.
+    instruction_entries: list[str] = []
+    prev_fields: list[str] = []
+    next_instruction_pc = 0
+    for pc, entry in enumerate(entries):
+        if entry == "":
+            expanded_fields = list(prev_fields)
+        else:
+            parts = entry.split(":")
+            if any(p == "" for p in parts) or len(parts) < 3:
+                expanded_fields = list(prev_fields)
+                if len(expanded_fields) < len(parts):
+                    expanded_fields.extend([""] * (len(parts) - len(expanded_fields)))
+                for idx, val in enumerate(parts):
+                    if val != "":
+                        expanded_fields[idx] = val
+            else:
+                expanded_fields = parts
+        prev_fields = expanded_fields
+
+        if pc == next_instruction_pc:
+            instruction_entries.append(":".join(expanded_fields))
+            opcode = bytecode[pc]
+            next_instruction_pc = pc + 1 + (opcode - 0x5F if 0x60 <= opcode <= 0x7F else 0)
+    return instruction_entries
+
+
 class VyperStandardJson(AbstractPlatform):
     """
     Vyper platform
@@ -97,12 +134,12 @@ class VyperStandardJson(AbstractPlatform):
                 ].replace("0x", "")
                 # Vyper does not provide the source mapping for the init bytecode
                 source_unit.srcmaps_init[contract_name] = []
-                source_unit.srcmaps_runtime[contract_name] = contract_metadata["evm"][
-                    "deployedBytecode"
-                ]["sourceMap"].split(";")
-                source_unit.bytecodes_runtime[contract_name] = contract_metadata["evm"][
-                    "deployedBytecode"
-                ]["object"].replace("0x", "")
+                deployed_bytecode = contract_metadata["evm"]["deployedBytecode"]
+                bytecode_runtime = deployed_bytecode["object"].replace("0x", "")
+                source_unit.bytecodes_runtime[contract_name] = bytecode_runtime
+                source_unit.srcmaps_runtime[contract_name] = _extract_runtime_srcmap(
+                    deployed_bytecode["sourceMap"], bytecode_runtime
+                )
                 source_unit.natspec[contract_name] = Natspec(
                     contract_metadata["userdoc"], contract_metadata["devdoc"]
                 )
