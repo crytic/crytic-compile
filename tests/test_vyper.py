@@ -48,6 +48,13 @@ from crytic_compile.platform.vyper import VyperStandardJson
             {"pc_pos_map_compressed": "0:10:0;-1:-1:-1;"},
             ["0:10:0", "-1:-1:-1"],
         ),
+        (
+            "vyper-0.4.3",
+            # PC map omits trailing runtime bytecode byte(s) without source entries
+            "0x60010000",
+            {"pc_pos_map_compressed": "0:10:0;-1:-1:-1;12:4:0"},
+            ["0:10:0", "12:4:0"],
+        ),
     ],
 )
 def test_runtime_source_map(

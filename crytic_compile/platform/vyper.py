@@ -32,7 +32,7 @@ def _extract_runtime_srcmap(source_map: str | dict, bytecode_hex: str) -> list[s
 
     entries = source_map["pc_pos_map_compressed"].split(";")
     bytecode = bytes.fromhex(bytecode_hex)
-    if not bytecode or len(entries) != len(bytecode):
+    if not bytecode or len(entries) > len(bytecode):
         return entries
 
     # Vyper 0.4+ emits one entry per bytecode byte; collapse PUSH immediates to
