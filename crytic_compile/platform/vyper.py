@@ -36,14 +36,30 @@ def _extract_runtime_srcmap(source_map: str | dict, bytecode_hex: str) -> list[s
         return entries
 
     # Vyper 0.4+ emits one entry per bytecode byte; collapse PUSH immediates to
-    # instruction boundaries to match crytic-compile's instruction-indexed srcmaps.
+    # instruction boundaries while carrying forward compressed fields across skipped bytes.
     instruction_entries: list[str] = []
-    pc = 0
-    size = len(bytecode)
-    while pc < size:
-        instruction_entries.append(entries[pc])
-        opcode = bytecode[pc]
-        pc += 1 + (opcode - 0x5F if 0x60 <= opcode <= 0x7F else 0)
+    prev_fields: list[str] = []
+    next_instruction_pc = 0
+    for pc, entry in enumerate(entries):
+        if entry == "":
+            expanded_fields = list(prev_fields)
+        else:
+            parts = entry.split(":")
+            if any(p == "" for p in parts) or len(parts) < 3:
+                expanded_fields = list(prev_fields)
+                if len(expanded_fields) < len(parts):
+                    expanded_fields.extend([""] * (len(parts) - len(expanded_fields)))
+                for idx, val in enumerate(parts):
+                    if val != "":
+                        expanded_fields[idx] = val
+            else:
+                expanded_fields = parts
+        prev_fields = expanded_fields
+
+        if pc == next_instruction_pc:
+            instruction_entries.append(":".join(expanded_fields))
+            opcode = bytecode[pc]
+            next_instruction_pc = pc + 1 + (opcode - 0x5F if 0x60 <= opcode <= 0x7F else 0)
     return instruction_entries
 
 

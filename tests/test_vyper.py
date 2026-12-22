@@ -41,6 +41,13 @@ from crytic_compile.platform.vyper import VyperStandardJson
             },
             ["0:10:0", "12:4:0", "20:5:0:i", "-1:-1:-1"],
         ),
+        (
+            "vyper-0.4.3",
+            # Compressed reset on PUSH1 immediate inherited by following STOP
+            "0x600100",
+            {"pc_pos_map_compressed": "0:10:0;-1:-1:-1;"},
+            ["0:10:0", "-1:-1:-1"],
+        ),
     ],
 )
 def test_runtime_source_map(
